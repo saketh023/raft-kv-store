@@ -129,6 +129,55 @@ class DiskStorageTest {
         assertEquals(List.of("1@1", "2@1"), reopened());
     }
 
+    private String text(String file) throws IOException {
+        return Files.readString(dir.resolve(file));
+    }
+
+    private static LogEntry put(long index, long term, String key, String value) {
+        return new LogEntry(index, term, new KvCommand("client", index, key, value.getBytes()).encode());
+    }
+
+    /** The entry lines of the readable log. */
+    private List<String> readableEntries() throws IOException {
+        return text(ReadableFiles.LOG_FILE).lines().filter(l -> l.matches("\\d.*")).map(l -> l.replaceAll(" +", " "))
+                .toList();
+    }
+
+    @Test
+    void readableLogFollowsEveryChange() throws IOException {
+        List<String> expected = List.of("1 1 (empty entry: marks the start of term 1)", "2 1 PUT \"user:1\" = \"Ada\"",
+                "3 2 DELETE \"user:1\"");
+        try (DiskStorage s = DiskStorage.open(dir)) {
+            s.append(new LogEntry(1, 1, new byte[0]));
+            s.append(put(2, 1, "user:1", "Ada"));
+            s.append(put(3, 1, "lost", "x"));
+            s.append(put(4, 1, "lost", "y"));
+            s.truncateFrom(3);
+            s.append(new LogEntry(3, 2, new KvCommand("client", 3, "user:1", null).encode()));
+            s.sync();
+            assertEquals(expected, readableEntries());
+        }
+        Files.delete(dir.resolve(ReadableFiles.LOG_FILE)); // rebuilt from the real log
+        DiskStorage.open(dir).close();
+        assertEquals(expected, readableEntries());
+        assertFalse(Files.exists(dir.resolve(ReadableFiles.SNAPSHOT_FILE)));
+    }
+
+    @Test
+    void readableSnapshotShowsTheCompactedData() throws IOException {
+        KvStateMachine m = new KvStateMachine();
+        m.apply(put(1, 1, "b", "2").command());
+        m.apply(put(2, 1, "a", "1").command());
+        try (DiskStorage s = DiskStorage.open(dir)) {
+            s.append(put(1, 1, "b", "2"));
+            s.append(put(2, 1, "a", "1"));
+            s.append(put(3, 1, "c", "3"));
+            s.saveSnapshot(new RaftSnapshot(2, 1, m.snapshot()), List.of(put(3, 1, "c", "3")));
+        }
+        assertEquals(List.of("3 1 PUT \"c\" = \"3\""), readableEntries());
+        assertTrue(text(ReadableFiles.SNAPSHOT_FILE).endsWith("\n\"a\" = \"1\"\n\"b\" = \"2\"\n"));
+    }
+
     @Test
     void damagedVoteFileFailsTheOpen() throws IOException {
         try (DiskStorage s = DiskStorage.open(dir)) {

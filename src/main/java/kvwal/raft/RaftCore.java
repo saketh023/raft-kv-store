@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
+import kvwal.raft.EventLog.Stage;
 import kvwal.raft.Message.AppendRequest;
 import kvwal.raft.Message.AppendResponse;
 import kvwal.raft.Message.SnapshotRequest;
@@ -80,6 +81,7 @@ public final class RaftCore {
         boolean probeSent;
         int snapshotWait;     // ticks until an unanswered snapshot is sent again
         long ackedRound;
+        long announced;       // highest index we logged sending; repeats are not news
         boolean active;       // heard from since the last quorum check
 
         Peer(int id, long next) {
@@ -104,6 +106,7 @@ public final class RaftCore {
     private final RaftStorage storage;
     private final RaftLog log;
     private final Random random;
+    private final EventLog events;
 
     private long term;
     private int votedFor;
@@ -115,6 +118,7 @@ public final class RaftCore {
     private long appliedIndex; // handed to the caller for applying
     private int elapsed;       // ticks since leader contact, a granted vote, or our own last attempt
     private int electionTimeout;
+    private int failedAttempts; // elections tried since there last was a leader
     private final Set<Integer> votes = new HashSet<>();
 
     // Leader only.
@@ -131,6 +135,11 @@ public final class RaftCore {
     private RaftSnapshot toRestore;
 
     public RaftCore(Config cfg, RaftStorage storage, Random random) {
+        this(cfg, storage, random, EventLog.NONE);
+    }
+
+    RaftCore(Config cfg, RaftStorage storage, Random random, EventLog events) {
+        this.events = events;
         this.cfg = cfg;
         this.id = cfg.id();
         this.majority = cfg.members().size() / 2 + 1;
@@ -176,6 +185,9 @@ public final class RaftCore {
             }
             if (alive < majority) {
                 // Probably on the wrong side of a partition. Stop accepting work that can't commit.
+                int reached = alive;
+                events.info(Stage.ELECTION, () -> "no longer leader: only " + reached + " of "
+                        + cfg.members().size() + " nodes reachable, need " + majority);
                 becomeFollower(term, NO_LEADER);
             }
         }
@@ -186,6 +198,8 @@ public final class RaftCore {
             return;
         }
         if (m.term() > term) {
+            events.log(role == Role.LEADER, Stage.ELECTION, () -> "node " + m.from() + " is already in term "
+                    + m.term() + (role == Role.LEADER ? ": no longer leader of term " + term : ", moving on from " + term));
             becomeFollower(m.term(), NO_LEADER);
         }
         if (m.term() < term) {
@@ -249,7 +263,9 @@ public final class RaftCore {
     /** Makes everything so far durable, then releases the consequences. */
     public Output drain() throws IOException {
         persistVote();
-        log.sync();
+        if (log.sync()) {
+            events.info(Stage.STORE, () -> "log is safely on disk up to entry " + log.lastIndex());
+        }
         // Nothing below changes durable state.
         if (role == Role.LEADER) {
             advanceCommit();
@@ -275,6 +291,10 @@ public final class RaftCore {
     // ------------------------------------------------------------- elections
 
     private void startPreVote() throws IOException {
+        int lost = leaderId;
+        events.log(failedAttempts++ == 0, Stage.ELECTION, () ->
+                (lost == NO_LEADER ? "there is no leader" : "lost contact with leader node " + lost)
+                + ": asking the others if they would vote for me (still term " + term + ")");
         role = Role.PRE_CANDIDATE;
         leaderId = NO_LEADER;
         campaign(true);
@@ -285,6 +305,8 @@ public final class RaftCore {
         term++;
         votedFor = id;
         voteDirty = true;
+        events.info(Stage.ELECTION, () -> "a majority would: I am a candidate for term " + term
+                + ", voting for myself and asking for votes");
         campaign(false);
     }
 
@@ -329,10 +351,19 @@ public final class RaftCore {
                 resetElectionTimer();
             }
         }
+        events.log(!v.pre(), Stage.ELECTION, () -> {
+            String who = "node " + v.from() + (v.pre() ? " (pre-vote)" : "") + " in term " + term;
+            return grant ? "voting for " + who
+                    : "refusing my vote to " + who + ": " + (!upToDate ? "its log is behind mine"
+                            : v.pre() ? "I still have a leader" : "I already voted for node " + votedFor);
+        });
         outbox.add(new VoteResponse(id, v.from(), term, v.pre(), grant));
     }
 
     private void onVoteResponse(VoteResponse v) throws IOException {
+        events.log(!v.pre() && role == Role.CANDIDATE, Stage.ELECTION, () -> "node " + v.from()
+                + (v.granted() ? " votes for me" : " refuses me its vote") + (v.pre() ? " (pre-vote)" : "")
+                + " in term " + term + ", need " + majority + " of " + cfg.members().size() + " votes");
         if (v.granted() && role == (v.pre() ? Role.PRE_CANDIDATE : Role.CANDIDATE)) {
             addVote(v.from(), v.pre());
         }
@@ -359,6 +390,8 @@ public final class RaftCore {
     private void becomeLeader() throws IOException {
         role = Role.LEADER;
         leaderId = id;
+        failedAttempts = 0;
+        events.info(Stage.ELECTION, () -> "won the election: I am the LEADER of term " + term);
         peers.clear();
         for (int m : cfg.members()) {
             if (m != id) {
@@ -391,6 +424,9 @@ public final class RaftCore {
             return;
         }
         long snapIndex = log.snapshot().index();
+        if (a.entries().isEmpty()) {
+            events.detail(Stage.REPLICATE, () -> "heartbeat from leader node " + a.from());
+        }
         if (a.prevIndex() > log.lastIndex()) {
             reject(a, log.lastIndex() + 1);
             return;
@@ -418,16 +454,27 @@ public final class RaftCore {
                 if (e.index() <= commitIndex) {
                     throw new IllegalStateException("leader " + a.from() + " contradicts committed entry " + e);
                 }
+                events.info(Stage.REPLICATE, () -> "dropping " + Describe.range(e.index(), log.lastIndex())
+                        + ": never committed, and leader node " + a.from() + " has something else there");
                 log.truncateFrom(e.index());
             }
+            events.info(Stage.REPLICATE, () -> "received entry " + e.index() + " from leader node " + a.from()
+                    + ": " + Describe.entry(e, Describe.SHORT));
             log.append(e);
         }
         long lastNew = a.prevIndex() + a.entries().size();
-        commitIndex = Math.max(commitIndex, Math.min(a.leaderCommit(), lastNew));
+        long newCommit = Math.min(a.leaderCommit(), lastNew);
+        if (newCommit > commitIndex) {
+            events.info(Stage.REPLICATE, () -> "leader node " + a.from() + " says "
+                    + Describe.range(commitIndex + 1, newCommit) + " committed");
+            commitIndex = newCommit;
+        }
         outbox.add(new AppendResponse(id, a.from(), term, true, lastNew, a.round()));
     }
 
     private void reject(AppendRequest a, long retryFrom) {
+        events.info(Stage.REPLICATE, () -> "my log does not match leader node " + a.from() + " before entry "
+                + (a.prevIndex() + 1) + ": asking it to resend from " + retryFrom);
         outbox.add(new AppendResponse(id, a.from(), term, false, retryFrom, a.round()));
     }
 
@@ -437,6 +484,8 @@ public final class RaftCore {
         }
         RaftSnapshot s = m.snapshot();
         if (s.index() > commitIndex) {
+            events.info(Stage.SNAPSHOT, () -> "received a snapshot from leader node " + m.from()
+                    + " covering entries 1-" + s.index() + " (" + s.data().length + " bytes)");
             persistVote();
             log.adopt(s);
             commitIndex = s.index();
@@ -451,6 +500,10 @@ public final class RaftCore {
         if (role == Role.LEADER) {
             return false; // two leaders in one term can't happen; don't let a confused peer depose us
         }
+        if (leaderId != leader) {
+            events.info(Stage.ELECTION, () -> "following node " + leader + ", the leader of term " + term);
+        }
+        failedAttempts = 0;
         becomeFollower(term, leader);
         resetElectionTimer();
         return true;
@@ -474,6 +527,9 @@ public final class RaftCore {
         p.active = true;
         p.ackedRound = Math.max(p.ackedRound, r.round());
         if (r.success()) {
+            if (r.index() > p.match) {
+                events.info(Stage.REPLICATE, () -> "node " + p.id + " has stored everything up to entry " + r.index());
+            }
             p.match = Math.max(p.match, r.index());
             p.next = Math.max(p.next, p.match + 1);
             p.probing = false;
@@ -483,6 +539,7 @@ public final class RaftCore {
             p.next = Math.max(p.match + 1, Math.min(r.index(), log.lastIndex() + 1));
             p.probing = true;
             p.probeSent = false;
+            events.info(Stage.REPLICATE, () -> "node " + p.id + " is behind: resending from entry " + p.next);
         }
     }
 
@@ -490,6 +547,9 @@ public final class RaftCore {
         RaftSnapshot snap = log.snapshot();
         if (p.next <= snap.index()) {
             if (p.snapshotWait == 0) {
+                events.log(snap.index() > p.announced, Stage.SNAPSHOT, () -> "sending node " + p.id
+                        + " a snapshot of entries 1-" + snap.index() + ", it is too far behind for the log");
+                p.announced = Math.max(p.announced, snap.index());
                 outbox.add(new SnapshotRequest(id, p.id, term, snap, round));
                 p.snapshotWait = 4 * cfg.electionTicks();
             } else if (heartbeat) {
@@ -505,6 +565,14 @@ public final class RaftCore {
             List<LogEntry> batch = room ? log.batch(p.next, cfg.maxBatchBytes()) : List.of();
             if (batch.isEmpty() && !heartbeat) {
                 return;
+            }
+            if (batch.isEmpty()) {
+                events.detail(Stage.REPLICATE, () -> "heartbeat to node " + p.id);
+            } else {
+                long end = p.next + batch.size() - 1;
+                events.log(end > p.announced, Stage.REPLICATE,
+                        () -> "sending " + Describe.range(p.next, end) + " to node " + p.id);
+                p.announced = Math.max(p.announced, end);
             }
             outbox.add(append(p, p.next - 1, batch));
             heartbeat = false;
@@ -526,6 +594,8 @@ public final class RaftCore {
         long candidate = majorityOf(log.lastIndex(), false);
         // Counting replicas is only valid for entries of our own term (Raft paper, section 5.4.2).
         if (candidate > commitIndex && log.termAt(candidate) == term) {
+            events.info(Stage.REPLICATE, () -> Describe.range(commitIndex + 1, candidate) + " stored by at least "
+                    + majority + " of " + cfg.members().size() + " nodes: committed");
             commitIndex = candidate;
         }
     }

@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -17,10 +18,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 import kvwal.raft.ClientProtocol.Request;
 import kvwal.raft.ClientProtocol.Response;
 import kvwal.raft.ClientProtocol.Status;
+import kvwal.raft.EventLog.Stage;
 
 /**
  * A running node: drives a {@link RaftCore} with real time, disk and network, and applies committed
@@ -33,11 +36,26 @@ import kvwal.raft.ClientProtocol.Status;
  * the rest of the cluster carries on without it.
  */
 public final class RaftServer implements AutoCloseable {
+    /** How much a node prints to standard output about what it is doing. */
+    public enum LogLevel {
+        OFF,
+        /** Elections, connections, client requests, and every entry's way through the cluster. */
+        NORMAL,
+        /** Also heartbeats and repeated attempts, several lines a second even when idle. */
+        VERBOSE
+    }
+
     public static final class Options {
         private int tickMillis = 50;
         private int electionTicks = 10;
         private int heartbeatTicks = 2;
         private long compactionThresholdBytes = 16L * 1024 * 1024;
+        private LogLevel logLevel = LogLevel.OFF;
+
+        public Options logLevel(LogLevel level) {
+            this.logLevel = Objects.requireNonNull(level);
+            return this;
+        }
 
         /** Length of one tick; election and heartbeat times are multiples of it. */
         public Options tickMillis(int ms) {
@@ -84,6 +102,7 @@ public final class RaftServer implements AutoCloseable {
     private static final long REQUEST_TIMEOUT_MS = 5_000;
 
     private final Options opts;
+    private final EventLog log;
     private final DiskStorage storage;
     private final RaftCore core;
     private final TcpTransport transport;
@@ -106,12 +125,18 @@ public final class RaftServer implements AutoCloseable {
         RaftCore.Config cfg = new RaftCore.Config(id, members.keySet(), opts.electionTicks, opts.heartbeatTicks,
                 d.maxBatchBytes(), d.maxInflightEntries());
         this.storage = DiskStorage.open(dir);
+        this.log = new EventLog(id, opts.logLevel, System.out);
         try {
-            this.core = new RaftCore(cfg, storage, new Random());
+            this.core = new RaftCore(cfg, storage, new Random(), log);
+            log.info(Stage.NODE, () -> "starting with data in " + dir.toAbsolutePath() + ": term " + core.term()
+                    + ", log up to entry " + core.lastIndex() + ", snapshot up to " + core.snapshotIndex()
+                    + "; cluster is " + members);
             this.status = currentStatus();
-            this.transport = new TcpTransport(id, members, m -> events.offer(() -> core.receive(m)), this::handle);
+            this.transport = new TcpTransport(id, members, m -> events.offer(() -> core.receive(m)),
+                    this::handle, log);
         } catch (IOException | RuntimeException e) {
             storage.close();
+            log.close();
             throw e;
         }
         this.loop = new Thread(this::run, "raft-" + id);
@@ -159,6 +184,8 @@ public final class RaftServer implements AutoCloseable {
                 process(core.drain());
                 if (core.logBytes() > opts.compactionThresholdBytes && core.appliedIndex() > core.snapshotIndex()) {
                     core.compact(core.appliedIndex(), machine.snapshot());
+                    log.info(Stage.SNAPSHOT, () -> "log grew large: replaced entries 1-" + core.snapshotIndex()
+                            + " with a snapshot of the " + machine.size() + " keys");
                 }
                 status = currentStatus();
             }
@@ -174,6 +201,8 @@ public final class RaftServer implements AutoCloseable {
             reads.values().forEach(r -> r.reply().complete(Response.of(Status.RETRY)));
             closeQuietly(transport);
             closeQuietly(storage);
+            log.info(Stage.NODE, () -> failure == null ? "stopped" : "stopped by " + failure);
+            log.close();
         }
     }
 
@@ -181,23 +210,32 @@ public final class RaftServer implements AutoCloseable {
         out.messages().forEach(transport::send);
         if (out.snapshot() != null) {
             machine.restore(out.snapshot().data());
+            log.info(Stage.SNAPSHOT, () -> "loaded " + machine.size() + " keys from the snapshot of entries 1-"
+                    + out.snapshot().index());
             Map<Long, PendingWrite> covered = writes.headMap(out.snapshot().index(), true);
             covered.values().forEach(w -> w.reply().complete(Response.of(Status.RETRY)));
             covered.clear();
         }
         for (LogEntry e : out.committed()) {
             if (!e.isNoOp()) {
-                machine.apply(e.command());
+                boolean isNew = machine.apply(e.command());
+                log.info(Stage.STORE, () -> (isNew ? "applied entry " : "skipped a repeated request in entry ")
+                        + e.index() + ": " + Describe.entry(e, Describe.SHORT));
             }
             PendingWrite w = writes.remove(e.index());
             if (w != null) {
                 // A different term means another leader's entry took the slot; ours is gone.
-                w.reply().complete(Response.of(w.term() == e.term() ? Status.OK : Status.RETRY));
+                boolean ours = w.term() == e.term();
+                log.info(Stage.CLIENT, () -> ours ? "answered the client: entry " + e.index() + " is done"
+                        : "told the client to retry: its entry " + e.index() + " was replaced");
+                w.reply().complete(Response.of(ours ? Status.OK : Status.RETRY));
             }
         }
         for (long id : out.readyReads()) {
             PendingRead r = reads.remove(id);
             byte[] v = machine.get(r.key());
+            log.info(Stage.CLIENT, () -> "answered GET " + Describe.text(r.key(), Describe.SHORT) + ": "
+                    + (v == null ? "not found" : Describe.value(v, Describe.SHORT)));
             r.reply().complete(v == null ? Response.of(Status.NOT_FOUND) : Response.ok(v));
         }
         for (long id : out.failedReads()) {
@@ -205,6 +243,7 @@ public final class RaftServer implements AutoCloseable {
         }
         if (core.role() != RaftCore.Role.LEADER && !writes.isEmpty()) {
             // They may still commit under the next leader, so the outcome is unknown.
+            log.info(Stage.CLIENT, () -> "told " + writes.size() + " waiting client(s) to retry with the next leader");
             for (Iterator<PendingWrite> it = writes.values().iterator(); it.hasNext(); it.remove()) {
                 it.next().reply().complete(Response.of(Status.RETRY));
             }
@@ -228,7 +267,10 @@ public final class RaftServer implements AutoCloseable {
             case GET:
                 event = () -> {
                     long id = nextReadId++;
-                    if (core.requestRead(id)) {
+                    boolean accepted = core.requestRead(id);
+                    logRequest(() -> "GET " + Describe.text(q.key(), Describe.SHORT), accepted
+                            ? "checking that I am still the leader" : null);
+                    if (accepted) {
                         reads.put(id, new PendingRead(q.key(), reply));
                     } else {
                         reply.complete(Response.notLeader(core.leaderId()));
@@ -241,6 +283,8 @@ public final class RaftServer implements AutoCloseable {
                 }
                 event = () -> {
                     long index = core.propose(q.command());
+                    logRequest(() -> Describe.command(KvCommand.decode(q.command()), Describe.SHORT),
+                            index < 0 ? null : "adding it to my log as entry " + index);
                     if (index < 0) {
                         reply.complete(Response.notLeader(core.leaderId()));
                     } else {
@@ -259,6 +303,13 @@ public final class RaftServer implements AutoCloseable {
             Thread.currentThread().interrupt();
             return Response.of(Status.RETRY);
         }
+    }
+
+    /** {@code plan} is what happens next, or null if this node can't help. */
+    private void logRequest(Supplier<String> request, String plan) {
+        log.info(Stage.CLIENT, () -> "client asks: " + request.get() + "; " + (plan != null ? plan
+                : core.leaderId() == RaftCore.NO_LEADER ? "refused, there is no leader right now"
+                : "sending the client to node " + core.leaderId() + ", the leader"));
     }
 
     /** A malformed command must be stopped here: once committed, it would stop every node. */

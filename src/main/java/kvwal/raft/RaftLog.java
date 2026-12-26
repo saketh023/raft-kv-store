@@ -61,12 +61,14 @@ final class RaftLog {
         bytes = sizeOf(entries);
     }
 
-    /** Makes every appended entry durable. */
-    void sync() throws IOException {
-        if (dirty) {
-            storage.sync();
-            dirty = false;
+    /** Makes every appended entry durable. Returns whether there was anything to do. */
+    boolean sync() throws IOException {
+        if (!dirty) {
+            return false;
         }
+        storage.sync();
+        dirty = false;
+        return true;
     }
 
     /** Entries from {@code from} on, stopping once {@code maxBytes} is reached (at least one if any). */
