@@ -10,13 +10,16 @@ import kvwal.raft.RaftServer;
 /**
  * Runs one cluster node until it is killed.
  *
- * <p>Usage: RaftNode id dir members, where members is the same on every node:
- * {@code 1=localhost:7001,2=localhost:7002,3=localhost:7003}
+ * <p>Usage: RaftNode id dir members [normal|verbose|off], where members is the same on every node:
+ * {@code 1=localhost:7001,2=localhost:7002,3=localhost:7003}. The last argument says how much to
+ * print; verbose adds heartbeats.
  */
 public final class RaftNode {
     public static void main(String[] args) throws Exception {
-        if (args.length != 3) {
-            System.err.println("usage: RaftNode <id> <dir> <id=host:port,...>");
+        RaftServer.LogLevel level = args.length == 3 ? RaftServer.LogLevel.NORMAL
+                : args.length == 4 ? parseLevel(args[3]) : null;
+        if (level == null) {
+            System.err.println("usage: RaftNode <id> <dir> <id=host:port,...> [normal|verbose|off]");
             System.exit(2);
         }
         int id = Integer.parseInt(args[0]);
@@ -25,13 +28,22 @@ public final class RaftNode {
             System.err.println("node " + id + " is not in the member list");
             System.exit(2);
         }
-        RaftServer server = RaftServer.start(id, members, Path.of(args[1]), new RaftServer.Options());
+        RaftServer server = RaftServer.start(id, members, Path.of(args[1]), new RaftServer.Options().logLevel(level));
         Runtime.getRuntime().addShutdownHook(new Thread(server::close));
         System.out.println("node " + id + " listening on " + members.get(id));
         server.join();
         if (server.failure() != null) {
             Runtime.getRuntime().halt(1);
         }
+    }
+
+    private static RaftServer.LogLevel parseLevel(String s) {
+        for (RaftServer.LogLevel l : RaftServer.LogLevel.values()) {
+            if (l.name().equalsIgnoreCase(s)) {
+                return l;
+            }
+        }
+        return null;
     }
 
     static Map<Integer, InetSocketAddress> parseMembers(String s) {

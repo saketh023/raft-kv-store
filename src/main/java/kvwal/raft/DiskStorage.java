@@ -30,7 +30,9 @@ import kvwal.WriteAheadLog;
  *   <li>{@code raft.lock}: held while open, so two processes can't run the same node.
  * </ul>
  *
- * The vote and snapshot files are replaced atomically, so a bad checksum there is real damage and
+ * {@link ReadableFiles} keeps text copies of the log and snapshot next to them.
+ *
+ * <p>The vote and snapshot files are replaced atomically, so a bad checksum there is real damage and
  * fails the open.
  */
 public final class DiskStorage implements RaftStorage {
@@ -48,6 +50,7 @@ public final class DiskStorage implements RaftStorage {
     private final Path snapshotPath;
     private final FileChannel lockChannel;
 
+    private ReadableFiles readable;
     private WriteAheadLog wal;
     /** Byte offset in the log file of each entry after the snapshot. */
     private final List<Long> offsets = new ArrayList<>();
@@ -67,6 +70,8 @@ public final class DiskStorage implements RaftStorage {
             loadVote();
             loadSnapshot();
             loadLog();
+            readable = new ReadableFiles(dir);
+            readable.reset(snapshot, recovered);
         } catch (IOException | RuntimeException e) {
             close();
             throw e;
@@ -186,6 +191,7 @@ public final class DiskStorage implements RaftStorage {
         long pos = wal.size();
         wal.append(toRecord(e));
         offsets.add(pos);
+        readable.append(e);
     }
 
     @Override
@@ -193,11 +199,13 @@ public final class DiskStorage implements RaftStorage {
         int i = Math.toIntExact(index - snapshot.index() - 1);
         wal.truncateTo(offsets.get(i));
         offsets.subList(i, offsets.size()).clear();
+        readable.truncateFrom(i);
     }
 
     @Override
     public void sync() throws IOException {
         wal.force();
+        readable.flush();
     }
 
     @Override
@@ -206,6 +214,7 @@ public final class DiskStorage implements RaftStorage {
         writeChecked(snapshotPath, SNAPSHOT_MAGIC, head.array(), s.data()); // step 1
         snapshot = s;
         replaceLog(remaining);                                              // step 2, redone by loadLog
+        readable.reset(s, remaining);
     }
 
     private void replaceLog(List<LogEntry> entries) throws IOException {
@@ -226,6 +235,9 @@ public final class DiskStorage implements RaftStorage {
 
     @Override
     public void close() throws IOException {
+        if (readable != null) {
+            readable.close();
+        }
         try {
             if (wal != null) {
                 wal.close();

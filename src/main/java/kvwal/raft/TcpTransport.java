@@ -18,6 +18,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import kvwal.raft.EventLog.Stage;
+
 /**
  * Moves bytes: one outgoing connection and thread per peer, one thread per incoming connection.
  * Raft tolerates lost messages, so when a peer is slow or down its messages are simply dropped.
@@ -34,13 +36,15 @@ final class TcpTransport implements Closeable {
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
     private final Consumer<Message> onMessage;
     private final Function<ClientProtocol.Request, ClientProtocol.Response> onRequest;
+    private final EventLog events;
     private volatile boolean closed;
 
     /** {@code onRequest} runs on the client's own connection thread and may block. */
     TcpTransport(int id, Map<Integer, InetSocketAddress> members, Consumer<Message> onMessage,
-            Function<ClientProtocol.Request, ClientProtocol.Response> onRequest) throws IOException {
+            Function<ClientProtocol.Request, ClientProtocol.Response> onRequest, EventLog events) throws IOException {
         this.onMessage = onMessage;
         this.onRequest = onRequest;
+        this.events = events;
         try {
             server.setReuseAddress(!System.getProperty("os.name", "").startsWith("Windows"));
             server.bind(members.get(id));
@@ -52,7 +56,7 @@ final class TcpTransport implements Closeable {
             if (peer != id) {
                 BlockingQueue<Message> q = new ArrayBlockingQueue<>(QUEUE);
                 queues.put(peer, q);
-                daemon("raft-" + id + "-to-" + peer, () -> sendLoop(address, q));
+                daemon("raft-" + id + "-to-" + peer, () -> sendLoop(peer, address, q));
             }
         });
         daemon("raft-" + id + "-accept", this::acceptLoop);
@@ -65,7 +69,9 @@ final class TcpTransport implements Closeable {
         }
     }
 
-    private void sendLoop(InetSocketAddress address, BlockingQueue<Message> q) {
+    private void sendLoop(int peer, InetSocketAddress address, BlockingQueue<Message> q) {
+        boolean connected = false;
+        boolean reported = false; // that it is unreachable
         while (!closed) {
             try (Socket s = new Socket()) {
                 sockets.add(s);
@@ -73,6 +79,8 @@ final class TcpTransport implements Closeable {
                     // A fresh InetSocketAddress so a changed DNS entry is picked up.
                     s.connect(new InetSocketAddress(address.getHostString(), address.getPort()), CONNECT_TIMEOUT_MS);
                     s.setTcpNoDelay(true);
+                    connected = true;
+                    events.info(Stage.NETWORK, () -> "connected to node " + peer + " at " + address);
                     DataOutputStream out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), 64 * 1024));
                     out.writeByte(Wire.HELLO_PEER);
                     while (!closed) {
@@ -87,6 +95,14 @@ final class TcpTransport implements Closeable {
                 }
             } catch (IOException e) {
                 q.clear(); // stale by the time the peer is back
+                if (closed) {
+                    return;
+                }
+                String what = connected ? "lost the connection to node " : "cannot reach node ";
+                events.log(connected || !reported, Stage.NETWORK,
+                        () -> what + peer + " at " + address + ", will keep trying");
+                connected = false;
+                reported = true;
                 try {
                     Thread.sleep(RECONNECT_DELAY_MS);
                 } catch (InterruptedException i) {

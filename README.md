@@ -145,6 +145,55 @@ Use the cluster from a fourth terminal:
 The other command is `delete <key>`. To see a failover, find the leader with `status`, stop it with
 Ctrl+C, and run `get` again. Start it again with the same command and it catches up.
 
+### What a node prints
+
+Each node reports what it is doing: connections, elections, client requests, and each entry's way
+through the cluster. This is leader node 3 handling `put user:9 Grace`:
+
+```text
+17:55:04.723 [node 3] CLIENT    client asks: PUT "user:9" = "Grace"; adding it to my log as entry 5
+17:55:04.726 [node 3] STORE     log is safely on disk up to entry 5
+17:55:04.726 [node 3] REPLICATE sending entry 5 to node 1
+17:55:04.727 [node 3] REPLICATE sending entry 5 to node 2
+17:55:04.731 [node 3] REPLICATE node 2 has stored everything up to entry 5
+17:55:04.731 [node 3] REPLICATE entry 5 stored by at least 2 of 3 nodes: committed
+17:55:04.731 [node 3] STORE     applied entry 5: PUT "user:9" = "Grace"
+17:55:04.732 [node 3] CLIENT    answered the client: entry 5 is done
+```
+
+And follower node 2 receiving it:
+
+```text
+17:55:04.727 [node 2] REPLICATE received entry 5 from leader node 3: PUT "user:9" = "Grace"
+17:55:04.730 [node 2] STORE     log is safely on disk up to entry 5
+17:55:04.789 [node 2] REPLICATE leader node 3 says entry 5 committed
+17:55:04.790 [node 2] STORE     applied entry 5: PUT "user:9" = "Grace"
+```
+
+Add `verbose` to the end of the `RaftNode` command to see heartbeats too, or `off` for silence.
+From Java, use `RaftServer.Options.logLevel`; the default there is off.
+
+### Looking at the stored data
+
+Each node's directory has plain-text copies of its files that you can open in any editor:
+
+| File | Contents |
+|---|---|
+| `raft.log.txt` | Every entry in the node's log, one per line |
+| `raft.snapshot.txt` | All keys and values as of the last snapshot, if there is one |
+
+```text
+INDEX    TERM   ENTRY
+4        2      (empty entry: marks the start of term 2)
+5        2      PUT "user:9" = "Grace"
+6        3      (empty entry: marks the start of term 3)
+7        3      DELETE "user:9"
+```
+
+They are for reading only. The node uses the binary files, whose checksums let it detect damage
+after a crash, and rewrites the text files from them when it starts. The last entries may not be
+committed yet, and long values are shortened. A node takes a snapshot when its log passes 16 MB.
+
 ### From Java
 
 ```java
@@ -234,9 +283,13 @@ Everything is under `src/main/java/kvwal`.
 | `raft/KvStateMachine` | The replicated map, with detection of repeated requests |
 | `raft/RaftServer`, `raft/TcpTransport` | A running node and its network connections |
 | `raft/KvClient` | The client |
+| `raft/EventLog`, `raft/ReadableFiles` | Console output, and the plain-text copies of the data |
 | `WriteAheadLog`, `RecordCodec` | The log file and its record format |
 | `KvStore`, `Snapshot` | The single-node store |
 | `tools/RaftNode`, `tools/RaftCli` | Command-line node and client |
 | `tools/Bench`, `tools/CrashWorker` | Benchmark, and the process the crash test kills |
 
 File formats and design trade-offs are described in the class comments.
+
+![Running a 4 node cluster](screensnip.png)
+*Running a 4 node cluster with some key value pairs added*

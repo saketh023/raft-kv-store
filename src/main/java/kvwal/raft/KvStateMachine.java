@@ -23,11 +23,12 @@ final class KvStateMachine {
     private final Map<String, byte[]> map = new HashMap<>();
     private final Map<String, Long> lastRequest = new HashMap<>();
 
-    void apply(byte[] command) {
+    /** Returns false if this was a repeat of a request already applied. */
+    boolean apply(byte[] command) {
         KvCommand c = KvCommand.decode(command);
         Long last = lastRequest.get(c.clientId());
         if (last != null && c.requestId() <= last) {
-            return;
+            return false;
         }
         lastRequest.put(c.clientId(), c.requestId());
         if (c.value() != null) {
@@ -35,6 +36,12 @@ final class KvStateMachine {
         } else {
             map.remove(c.key());
         }
+        return true;
+    }
+
+    /** The live map; callers must not modify it. */
+    Map<String, byte[]> contents() {
+        return map;
     }
 
     /** The stored array itself; callers must not modify it. */
