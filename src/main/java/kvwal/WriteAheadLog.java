@@ -183,6 +183,20 @@ public final class WriteAheadLog implements AutoCloseable {
         channel.force(true);
     }
 
+    /**
+     * Drops everything from byte {@code size} on, which must be a record boundary. Forced before
+     * returning: otherwise a crash could leave new records written over part of the old tail with
+     * valid old records after them, which recovery would report as mid-log corruption.
+     */
+    public void truncateTo(long size) throws IOException {
+        if (size < FILE_HEADER_BYTES || size > writePos) {
+            throw new IllegalArgumentException("cannot truncate a " + writePos + " byte log to " + size);
+        }
+        channel.truncate(size);
+        channel.force(true);
+        writePos = size;
+    }
+
     public long size() {
         return writePos;
     }

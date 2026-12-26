@@ -8,7 +8,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 
 /** File-system helpers for crash-safe file replacement. */
-final class Fs {
+public final class Fs {
     private Fs() {
     }
 
@@ -16,7 +16,7 @@ final class Fs {
      * Makes a rename or file creation in {@code dir} durable. On Linux a new directory entry is not
      * guaranteed to survive a power loss until the directory itself is fsynced.
      */
-    static void fsyncDir(Path dir) throws IOException {
+    public static void fsyncDir(Path dir) throws IOException {
         try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
             ch.force(true);
         } catch (IOException e) {
@@ -28,12 +28,12 @@ final class Fs {
     }
 
     /** Atomically replaces {@code target} with the already-fsynced {@code tmp}, then fsyncs the directory. */
-    static void atomicReplace(Path tmp, Path target) throws IOException {
+    public static void atomicReplace(Path tmp, Path target) throws IOException {
         Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         fsyncDir(target.toAbsolutePath().getParent());
     }
 
-    static Path tmpSibling(Path p) {
+    public static Path tmpSibling(Path p) {
         return p.resolveSibling(p.getFileName() + ".tmp");
     }
 }
